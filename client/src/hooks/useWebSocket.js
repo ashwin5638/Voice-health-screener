@@ -1,48 +1,73 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+function getWebSocketUrl() {
+  const configuredUrl = import.meta.env.VITE_WS_URL;
+  if (configuredUrl) return `${configuredUrl}/ws`;
+
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/ws`;
+}
+
 export function useWebSocket({ onMessage } = {}) {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState(null);
-  const wsRef = useRef(null);
-  const reconnectTimer = useRef(null);
-  const handlersRef = useRef(onMessage);
-  handlersRef.current = onMessage;
+
+  const socketRef = useRef(null);
+  const reconnectTimerRef = useRef(null);
+  const onMessageRef = useRef(onMessage);
+  onMessageRef.current = onMessage;
 
   const connect = useCallback(() => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsBase = import.meta.env.VITE_WS_URL || `${protocol}//${window.location.host}`;
-    const url = `${wsBase}/ws`;
-    let ws;
-    try { ws = new WebSocket(url); } catch (e) { setError(e.message); return; }
-    wsRef.current = ws;
-    ws.onopen = () => { setReady(true); setError(null); };
-    ws.onclose = () => {
-      setReady(false);
-      clearTimeout(reconnectTimer.current);
-      reconnectTimer.current = setTimeout(() => {
-        if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) connect();
-      }, 2500);
+    const socket = new WebSocket(getWebSocketUrl());
+    socketRef.current = socket;
+
+    socket.onopen = () => {
+      setReady(true);
+      setError(null);
     };
-    ws.onerror = () => setError('WebSocket connection error');
-    ws.onmessage = (event) => {
-      try { const data = JSON.parse(event.data); handlersRef.current?.(data); }
-      catch (err) { console.error('[WS] Parse error:', err); }
+
+    socket.onclose = () => {
+      setReady(false);
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = setTimeout(connect, 2500); // simple auto-reconnect
+    };
+
+    socket.onerror = () => {
+      setError('WebSocket connection error');
+    };
+
+    socket.onmessage = (event) => {
+      try {
+        const message = JSON.parse(event.data);
+        onMessageRef.current?.(message);
+      } catch (err) {
+        console.error('[WS] Failed to parse message:', err);
+      }
     };
   }, []);
 
   const send = useCallback((payload) => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify(payload)); return true;
-    }
-    return false;
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify(payload));
+    return true;
   }, []);
 
   const close = useCallback(() => {
-    clearTimeout(reconnectTimer.current);
-    if (wsRef.current) { wsRef.current.onclose = null; try { wsRef.current.close(); } catch {} wsRef.current = null; }
+    clearTimeout(reconnectTimerRef.current);
+    const socket = socketRef.current;
+    if (socket) {
+      socket.onclose = null; // prevent reconnect when we intentionally close
+      socket.close();
+      socketRef.current = null;
+    }
     setReady(false);
   }, []);
 
-  useEffect(() => { connect(); return () => close(); /* eslint-disable-next-line */ }, []);
+  useEffect(() => {
+    connect();
+    return close;
+  }, [close, connect]);
+
   return { ready, error, send, close };
 }

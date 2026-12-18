@@ -3,149 +3,176 @@ import { generateAgentReply } from '../services/llmService.js';
 import { buildReport } from '../services/reportService.js';
 
 const TARGET_SAMPLE_RATE = 16000;
-const OPEN = 1;
-const MIN_AUDIO_RMS = 0.008;
-const WHISPER_HALLUCINATIONS = /^(thank you|thanks for watching|thanks for viewing|thank you for watching|thank you for viewing|subscribe|bye|goodbye|you|hello|hi|so|um|uh|ah|okay|ok|yeah|yes|no|well|and|the|a|i|it|that|this|what|how|my|me|i'm|i am)\s*[.!?]*$/i;
+const MIN_AUDIO_VOLUME = 0.008; // skip silent audio
+const MIN_UTTERANCE_SECONDS = 0.4; // skip tiny clips
 
 export function createCallHandler(ws) {
   const session = {
-    active: false, messages: [], language: null,
-    audioQueue: [], processing: false, stopRequested: false,
+    active: false,
+    messages: [],
+    language: 'en',
+    audioQueue: [],
+    isProcessing: false,
   };
 
-  ws.on('message', (data) => {
-    let payload;
-    try { payload = JSON.parse(data.toString()); }
-    catch { sendError(ws, 'Invalid JSON payload'); return; }
+  ws.on('message', async (rawData) => {
+    const message = parseMessage(rawData);
+    if (!message) return send(ws, 'ERROR', { message: 'Invalid JSON payload' });
 
-    const { event } = payload;
-    Promise.resolve().then(() => {
-      switch (event) {
-        case 'START_CALL':  return handleStartCall(ws, session);
-        case 'AUDIO_CHUNK': return handleAudioChunk(ws, session, payload);
-        case 'END_CALL':    return handleEndCall(ws, session);
-        default:            sendError(ws, `Unknown event: ${event}`);
-      }
-    }).catch((err) => {
-      console.error('[CallHandler] Handler error:', err);
-      sendError(ws, err?.message || 'Internal error');
-    });
+    try {
+      if (message.event === 'START_CALL') await handleStartCall(ws, session);
+      else if (message.event === 'AUDIO_CHUNK') await handleAudioChunk(ws, session, message);
+      else if (message.event === 'END_CALL') await handleEndCall(ws, session);
+      else send(ws, 'ERROR', { message: `Unknown event: ${message.event}` });
+    } catch (err) {
+      console.error('[CallHandler] Error:', err);
+      send(ws, 'ERROR', { message: err.message || 'Internal server error' });
+    }
   });
 
   ws.on('close', () => {
     session.active = false;
-    session.stopRequested = true;
   });
 }
 
 async function handleStartCall(ws, session) {
-  session.active = true; session.messages = []; session.language = null;
-  session.audioQueue = []; session.processing = false; session.stopRequested = false;
+  session.active = true;
+  session.messages = [];
+  session.language = 'en';
+  session.audioQueue = [];
+  session.isProcessing = false;
 
   send(ws, 'STATUS', { status: 'THINKING', info: `STT: ${getSTTStatus()}` });
-  const greeting = "Hello, I'm your preliminary health intake assistant. I'm not a doctor, but I'll ask a few quick questions to summarise your concern. To begin, what's your name?";
+
+  const greeting =
+    "Hello, I'm your preliminary health intake assistant. I'll ask a few quick questions to summarise your concern. To begin, what's your name?";
+
   session.messages.push({ role: 'assistant', content: greeting });
   send(ws, 'AGENT_TEXT', { text: greeting, language: 'en' });
   send(ws, 'STATUS', { status: 'SPEAKING' });
 }
 
-async function handleAudioChunk(ws, session, payload) {
+async function handleAudioChunk(ws, session, message) {
   if (!session.active) return;
-  const { audio, sampleRate } = payload;
-  if (!Array.isArray(audio) || audio.length === 0) return;
+  if (!Array.isArray(message.audio) || message.audio.length === 0) return;
 
-  session.audioQueue.push({ audio: new Float32Array(audio), sampleRate: sampleRate || TARGET_SAMPLE_RATE });
-  if (session.processing) return;
+  session.audioQueue.push({
+    samples: new Float32Array(message.audio),
+    sampleRate: message.sampleRate || TARGET_SAMPLE_RATE,
+  });
 
-  session.processing = true;
-  send(ws, 'STATUS', { status: 'TRANSCRIBING' });
+  // If already processing, the chunk will be handled from the queue.
+  if (session.isProcessing) return;
 
+  session.isProcessing = true;
   try {
-    while (session.audioQueue.length > 0 && !session.stopRequested) {
-      const item = session.audioQueue.shift();
-      let pcm = item.audio;
-      if (item.sampleRate !== TARGET_SAMPLE_RATE) pcm = resampleLinear(pcm, item.sampleRate, TARGET_SAMPLE_RATE);
-
-      if (computeRms(pcm) < MIN_AUDIO_RMS) {
-        if (session.active && !session.stopRequested) send(ws, 'STATUS', { status: 'LISTENING' });
-        continue;
-      }
-
-      let transcript;
-      try { transcript = await transcribeAudio(pcm); }
-      catch (err) { sendError(ws, `Transcription failed: ${err.message}`); continue; }
-
-      const text = (transcript?.text || '').trim();
-      if (!text || isHallucination(text)) {
-        if (session.active && !session.stopRequested) send(ws, 'STATUS', { status: 'LISTENING' });
-        continue;
-      }
-
-      if (transcript.language && transcript.language !== 'unknown') session.language = transcript.language;
-
-      send(ws, 'TRANSCRIPT_UPDATE', { text, language: transcript.language, role: 'user' });
-      send(ws, 'STATUS', { status: 'THINKING' });
-      session.messages.push({ role: 'user', content: text });
-
-      let agentReply;
-      try { agentReply = await generateAgentReply(session.messages); }
-      catch (err) {
-        sendError(ws, `Assistant failed to respond: ${err.message}`);
-        session.messages.pop();
-        if (session.active && !session.stopRequested) send(ws, 'STATUS', { status: 'LISTENING' });
-        continue;
-      }
-
-      session.messages.push({ role: 'assistant', content: agentReply });
-      send(ws, 'AGENT_TEXT', { text: agentReply, language: session.language || 'en' });
-      send(ws, 'STATUS', { status: 'SPEAKING' });
-    }
-  } catch (err) {
-    sendError(ws, err?.message || 'Pipeline failure');
+    await processAudioQueue(ws, session);
   } finally {
-    session.processing = false;
+    session.isProcessing = false;
+  }
+}
+
+async function processAudioQueue(ws, session) {
+  while (session.active && session.audioQueue.length > 0) {
+    const next = session.audioQueue.shift();
+    const audio = resampleIfNeeded(next.samples, next.sampleRate);
+
+    if (!isUsableAudio(audio)) {
+      send(ws, 'STATUS', { status: 'LISTENING' });
+      continue;
+    }
+
+    send(ws, 'STATUS', { status: 'TRANSCRIBING' });
+
+    const transcript = await transcribeAudio(audio, { language: session.language });
+    const text = cleanTranscript(transcript.text);
+
+    if (!text) {
+      send(ws, 'STATUS', { status: 'LISTENING' });
+      continue;
+    }
+
+    session.language = transcript.language || session.language;
+
+    // 1) Show what the user said
+    send(ws, 'TRANSCRIPT_UPDATE', { text, language: session.language, role: 'user' });
+    session.messages.push({ role: 'user', content: text });
+
+    // 2) Ask LLM for the next intake question
+    send(ws, 'STATUS', { status: 'THINKING' });
+    const reply = await generateAgentReply(session.messages);
+
+    // 3) Send assistant reply back to client (client will speak it)
+    session.messages.push({ role: 'assistant', content: reply });
+    send(ws, 'AGENT_TEXT', { text: reply, language: session.language });
+    send(ws, 'STATUS', { status: 'SPEAKING' });
   }
 }
 
 async function handleEndCall(ws, session) {
-  session.active = false; session.stopRequested = true;
+  session.active = false;
   send(ws, 'STATUS', { status: 'THINKING' });
+
   const report = await buildReport(session.messages);
   send(ws, 'FINAL_REPORT', report);
   send(ws, 'STATUS', { status: 'IDLE' });
 }
 
-function send(ws, event, data) {
-  if (ws.readyState === OPEN) ws.send(JSON.stringify({ event, ...data }));
-}
-function sendError(ws, message) { send(ws, 'ERROR', { message }); }
-
-function computeRms(pcm) {
-  if (!pcm || pcm.length === 0) return 0;
-  let sum = 0;
-  for (let i = 0; i < pcm.length; i++) sum += pcm[i] * pcm[i];
-  return Math.sqrt(sum / pcm.length);
-}
-
-function isHallucination(text) {
-  if (!text) return true;
-  const trimmed = text.trim();
-  if (trimmed.length <= 1) return true;
-  if (WHISPER_HALLUCINATIONS.test(trimmed)) return true;
-  return false;
-}
-
-function resampleLinear(input, fromRate, toRate) {
-  if (fromRate === toRate) return input;
-  const ratio = fromRate / toRate;
-  const outLen = Math.max(1, Math.floor(input.length / ratio));
-  const out = new Float32Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const idx = i * ratio;
-    const i0 = Math.floor(idx);
-    const i1 = Math.min(i0 + 1, input.length - 1);
-    const frac = idx - i0;
-    out[i] = input[i0] * (1 - frac) + input[i1] * frac;
+function parseMessage(rawData) {
+  try {
+    return JSON.parse(rawData.toString());
+  } catch {
+    return null;
   }
-  return out;
+}
+
+function send(ws, event, data) {
+  if (ws.readyState === 1) {
+    ws.send(JSON.stringify({ event, ...data }));
+  }
+}
+
+function isUsableAudio(samples) {
+  const seconds = samples.length / TARGET_SAMPLE_RATE;
+  if (seconds < MIN_UTTERANCE_SECONDS) return false;
+
+  let sum = 0;
+  for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
+  const volume = Math.sqrt(sum / samples.length);
+  return volume >= MIN_AUDIO_VOLUME;
+}
+
+function cleanTranscript(text) {
+  const cleaned = (text || '').trim();
+  if (!cleaned || cleaned.length <= 1) return '';
+
+  // Ignore common Whisper noise/hallucinations.
+  const noise = /^(thank you|thanks for watching|subscribe|bye|you|ok|okay|um|uh|ah)\s*[.!?]*$/i;
+  if (noise.test(cleaned)) return '';
+
+  // Small MVP fixes for common misheard health phrases.
+  return cleaned
+    .replace(/\bi have it called\b/i, 'I have a cold')
+    .replace(/\bi have cold\b/i, 'I have a cold')
+    .replace(/\bi got cold\b/i, 'I have a cold')
+    .replace(/\bi'm ordering\b/i, "It's moderate")
+    .replace(/\bi am ordering\b/i, "It's moderate");
+}
+
+function resampleIfNeeded(input, fromRate) {
+  if (fromRate === TARGET_SAMPLE_RATE) return input;
+
+  const ratio = fromRate / TARGET_SAMPLE_RATE;
+  const outputLength = Math.max(1, Math.floor(input.length / ratio));
+  const output = new Float32Array(outputLength);
+
+  for (let i = 0; i < outputLength; i += 1) {
+    const sourceIndex = i * ratio;
+    const left = Math.floor(sourceIndex);
+    const right = Math.min(left + 1, input.length - 1);
+    const weight = sourceIndex - left;
+    output[i] = input[left] * (1 - weight) + input[right] * weight;
+  }
+
+  return output;
 }

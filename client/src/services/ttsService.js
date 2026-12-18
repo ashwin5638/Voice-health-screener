@@ -1,41 +1,120 @@
 let cachedVoices = [];
-let onSpeechEndCb = null;
+let onSpeechEndCallback = null;
 
-function isAvailable() { return typeof window !== 'undefined' && 'speechSynthesis' in window; }
+function isAvailable() {
+  return typeof window !== 'undefined' && 'speechSynthesis' in window;
+}
+
 function loadVoices() {
   if (!isAvailable()) return [];
-  const v = window.speechSynthesis.getVoices();
-  if (v && v.length) cachedVoices = v;
+  const voices = window.speechSynthesis.getVoices();
+  if (voices.length > 0) cachedVoices = voices;
   return cachedVoices;
 }
-if (isAvailable()) { loadVoices(); window.speechSynthesis.onvoiceschanged = () => { cachedVoices = window.speechSynthesis.getVoices(); }; }
+
+if (isAvailable()) {
+  loadVoices();
+  window.speechSynthesis.onvoiceschanged = loadVoices;
+}
+
+function getPreferredLanguages(language) {
+  return language === 'hi-IN'
+    ? ['hi-IN', 'hi', 'en-IN', 'en-US']
+    : ['en-IN', 'en-US', 'en-GB', 'en'];
+}
+
+function scoreVoice(voice, language) {
+  const preferredLanguages = getPreferredLanguages(language);
+  const voiceLang = (voice.lang || '').toLowerCase();
+  const voiceName = (voice.name || '').toLowerCase();
+  let score = 0;
+
+  // Prefer voices that match the requested language.
+  preferredLanguages.forEach((lang, index) => {
+    const normalized = lang.toLowerCase();
+    if (voiceLang === normalized) score += 100 - index * 10;
+    else if (voiceLang.startsWith(normalized)) score += 70 - index * 10;
+  });
+
+  // Prefer voices that usually sound more natural on common devices/browsers.
+  const naturalHints = ['natural', 'neural', 'online', 'google', 'microsoft', 'apple', 'siri'];
+  for (const hint of naturalHints) {
+    if (voiceName.includes(hint)) {
+      score += 20;
+      break;
+    }
+  }
+
+  // Small bonus for local service (often faster/stable), but don't outweigh language match.
+  if (voice.localService) score += 2;
+
+  return score;
+}
 
 function pickVoice(language) {
   const voices = loadVoices();
-  if (!voices.length) return null;
-  const isHindi = (l) => l === 'hi' || l === 'hi-IN' || l?.startsWith('hi');
-  const prefs = isHindi(language) ? ['hi-IN', 'hi', 'hin-IN', 'hin'] : ['en-IN', 'en-GB', 'en-AU', 'en-US', 'en'];
-  for (const p of prefs) { const exact = voices.find((v) => v.lang === p); if (exact) return exact; }
-  for (const p of prefs) { const starts = voices.find((v) => v.lang?.startsWith(p)); if (starts) return starts; }
-  return voices[0];
+  if (voices.length === 0) return null;
+
+  let bestVoice = voices[0];
+  let bestScore = -1;
+
+  for (const voice of voices) {
+    const score = scoreVoice(voice, language);
+    if (score > bestScore) {
+      bestScore = score;
+      bestVoice = voice;
+    }
+  }
+
+  return bestVoice;
 }
 
-export function isTTSAvailable() { return isAvailable(); }
-export function setOnSpeechEnd(cb) { onSpeechEndCb = cb; }
+export function isTTSAvailable() {
+  return isAvailable();
+}
+
+export function setOnSpeechEnd(callback) {
+  onSpeechEndCallback = callback;
+}
 
 export function speakText(text, language = 'en-IN') {
-  if (!isAvailable()) { onSpeechEndCb?.(); return; }
-  try { window.speechSynthesis.cancel(); } catch {}
-  const clean = (text || '').trim();
-  if (!clean) { onSpeechEndCb?.(); return; }
-  const utterance = new SpeechSynthesisUtterance(clean);
+  if (!isAvailable()) {
+    onSpeechEndCallback?.();
+    return;
+  }
+
+  window.speechSynthesis.cancel();
+
+  const cleanText = (text || '').trim();
+  if (!cleanText) {
+    onSpeechEndCallback?.();
+    return;
+  }
+
+  // Make sure voices are loaded (Chrome sometimes loads them lazily).
+  loadVoices();
+
+  const utterance = new SpeechSynthesisUtterance(cleanText);
   const voice = pickVoice(language);
-  if (voice) { utterance.voice = voice; utterance.lang = voice.lang; }
-  else { utterance.lang = (language === 'hi' || language === 'hi-IN') ? 'hi-IN' : 'en-IN'; }
-  utterance.rate = 0.95; utterance.pitch = 1.0; utterance.volume = 1.0;
-  utterance.onend = () => onSpeechEndCb?.();
-  utterance.onerror = (e) => { console.error('[TTS] Error:', e); onSpeechEndCb?.(); };
-  try { window.speechSynthesis.resume(); window.speechSynthesis.speak(utterance); }
-  catch (e) { console.error('[TTS] speak() threw:', e); onSpeechEndCb?.(); }
+
+  if (voice) {
+    utterance.voice = voice;
+    utterance.lang = voice.lang;
+  } else {
+    utterance.lang = language;
+  }
+
+  // Slightly slower and softer sounds less robotic in browser TTS.
+  utterance.rate = 0.95;
+  utterance.pitch = 1.05;
+  utterance.volume = 1;
+  utterance.onend = () => onSpeechEndCallback?.();
+  utterance.onerror = () => onSpeechEndCallback?.();
+
+  window.speechSynthesis.speak(utterance);
 }
-export function stopSpeaking() { if (!isAvailable()) return; try { window.speechSynthesis.cancel(); } catch {} }
+
+export function stopSpeaking() {
+  if (!isAvailable()) return;
+  window.speechSynthesis.cancel();
+}

@@ -64,7 +64,7 @@ voice-health-screener/
     │   ├── services/
     │   │   ├── llmService.js  # Multi-provider LLM with fallback
     │   │   ├── reportService.js
-    │   │   └── sttService.js  # Whisper STT (local)
+    │   │   └── sttService.js  # Whisper STT (Groq API)
     │   ├── websocket/
     │   │   └── callHandler.js # WebSocket call orchestration
     │   └── server.js

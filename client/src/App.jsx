@@ -11,71 +11,137 @@ export default function App() {
   const [status, setStatus] = useState('IDLE');
   const [transcript, setTranscript] = useState([]);
   const [report, setReport] = useState(null);
-  const [globalError, setGlobalError] = useState(null);
+  const [errorMessage, setErrorMessage] = useState('');
   const [callActive, setCallActive] = useState(false);
-  const speakingRef = useRef(false);
+
+  const isAssistantSpeakingRef = useRef(false);
   const callActiveRef = useRef(false);
   callActiveRef.current = callActive;
 
+  // When browser TTS finishes, go back to listening (if the call is still active).
   useEffect(() => {
     setOnSpeechEnd(() => {
-      speakingRef.current = false;
-      if (callActiveRef.current) setStatus((prev) => (prev === 'SPEAKING' ? 'LISTENING' : prev));
+      isAssistantSpeakingRef.current = false;
+      if (callActiveRef.current) setStatus('LISTENING');
     });
-    return () => { setOnSpeechEnd(null); stopSpeaking(); };
+
+    return () => {
+      setOnSpeechEnd(null);
+      stopSpeaking();
+    };
   }, []);
 
-  const handleMessage = useCallback((msg) => {
-    const { event, ...rest } = msg;
-    switch (event) {
+  const handleServerMessage = useCallback((message) => {
+    switch (message.event) {
       case 'STATUS':
-        if (rest.status === 'SPEAKING') { speakingRef.current = true; setStatus('SPEAKING'); }
-        else if (rest.status === 'LISTENING') { if (!speakingRef.current) setStatus('LISTENING'); }
-        else setStatus(rest.status);
+        handleStatusMessage(message.status);
         break;
+
       case 'TRANSCRIPT_UPDATE':
-        setTranscript((prev) => [...prev, { role: 'user', text: rest.text, language: rest.language }]);
+        setTranscript((prev) => [
+          ...prev,
+          { role: 'user', text: message.text, language: message.language },
+        ]);
         break;
+
       case 'AGENT_TEXT':
-        setTranscript((prev) => [...prev, { role: 'agent', text: rest.text, language: rest.language }]);
-        speakingRef.current = true;
-        setStatus('SPEAKING');
-        if (isTTSAvailable()) speakText(rest.text, rest.language === 'hi' ? 'hi-IN' : 'en-IN');
-        else setTimeout(() => { speakingRef.current = false; if (callActiveRef.current) setStatus('LISTENING'); }, Math.max(1500, rest.text?.length * 60));
+        handleAgentText(message);
         break;
+
       case 'FINAL_REPORT':
-        setReport(rest); speakingRef.current = false; stopSpeaking();
+        stopSpeaking();
+        isAssistantSpeakingRef.current = false;
+        setReport(message);
         break;
+
       case 'ERROR':
-        setGlobalError(rest.message || 'Unknown error');
+        setErrorMessage(message.message || 'Something went wrong.');
         break;
-      default: break;
+
+      default:
+        break;
     }
   }, []);
 
-  const { ready: wsReady, send } = useWebSocket({ onMessage: handleMessage });
+  function handleStatusMessage(nextStatus) {
+    // While TTS is still speaking, keep the UI in SPEAKING state.
+    if (nextStatus === 'LISTENING' && isAssistantSpeakingRef.current) {
+      setStatus('SPEAKING');
+      return;
+    }
+    if (nextStatus === 'SPEAKING') {
+      isAssistantSpeakingRef.current = true;
+    }
+    setStatus(nextStatus);
+  }
 
-  const handleAudioUtterance = useCallback((pcm, sampleRate) => {
-    if (speakingRef.current) return;
-    send({ event: 'AUDIO_CHUNK', audio: Array.from(pcm), sampleRate });
+  function handleAgentText(message) {
+    const text = message.text || '';
+    const language = message.language === 'hi' ? 'hi-IN' : 'en-IN';
+
+    setTranscript((prev) => [...prev, { role: 'agent', text, language: message.language }]);
+    isAssistantSpeakingRef.current = true;
+    setStatus('SPEAKING');
+
+    if (isTTSAvailable()) {
+      speakText(text, language);
+      return;
+    }
+
+    // Fallback when browser TTS is unavailable.
+    const approxSpeechMs = Math.max(1500, text.length * 60);
+    setTimeout(() => {
+      isAssistantSpeakingRef.current = false;
+      if (callActiveRef.current) setStatus('LISTENING');
+    }, approxSpeechMs);
+  }
+
+  const { ready: wsReady, send } = useWebSocket({ onMessage: handleServerMessage });
+
+  const handleAudioUtterance = useCallback((samples, sampleRate) => {
+    // Don't send the assistant's own spoken audio back to the server.
+    if (isAssistantSpeakingRef.current) return;
+    send({ event: 'AUDIO_CHUNK', audio: Array.from(samples), sampleRate });
   }, [send]);
 
   const recorder = useAudioRecorder({
     onUtterance: handleAudioUtterance,
-    onStatus: (s) => setStatus((prev) => (['SPEAKING', 'THINKING', 'TRANSCRIBING'].includes(prev) ? prev : s)),
+    onStatus: (nextStatus) => {
+      // Don't override important server-side statuses.
+      setStatus((current) => {
+        const busy = current === 'SPEAKING' || current === 'THINKING' || current === 'TRANSCRIBING';
+        return busy ? current : nextStatus;
+      });
+    },
   });
 
   const toggleCall = useCallback(async () => {
-    setGlobalError(null);
+    setErrorMessage('');
+
     if (callActive) {
-      stopSpeaking(); await recorder.stop(); send({ event: 'END_CALL' });
-      setCallActive(false); speakingRef.current = false; return;
+      stopSpeaking();
+      await recorder.stop();
+      send({ event: 'END_CALL' });
+      setCallActive(false);
+      isAssistantSpeakingRef.current = false;
+      return;
     }
-    if (!wsReady) { setGlobalError('Not connected to server yet.'); return; }
-    setReport(null); setTranscript([]);
+
+    if (!wsReady) {
+      setErrorMessage('Not connected to server yet. Please wait a moment and try again.');
+      return;
+    }
+
+    setTranscript([]);
+    setReport(null);
     send({ event: 'START_CALL' });
-    const ok = await recorder.start();
-    if (!ok) { setGlobalError(recorder.error || 'Failed to start mic'); return; }
+
+    const started = await recorder.start();
+    if (!started) {
+      setErrorMessage(recorder.error || 'Failed to start microphone.');
+      return;
+    }
+
     setCallActive(true);
   }, [callActive, recorder, send, wsReady]);
 
@@ -90,7 +156,7 @@ export default function App() {
           </div>
           <h1 className="text-3xl font-bold text-slate-800 sm:text-4xl">Voice Health Screener</h1>
           <p className="mt-2 text-sm text-slate-500 max-w-lg mx-auto">
-            A preliminary AI intake assistant &mdash; not a substitute for professional medical advice.
+            A preliminary AI intake assistant. This is not a substitute for professional medical advice.
           </p>
         </header>
 
@@ -99,17 +165,18 @@ export default function App() {
             <div className="flex items-center justify-between mb-6">
               <StatusBadge status={status} />
               <span className={`text-xs font-medium ${wsReady ? 'text-emerald-600' : 'text-red-500'}`}>
-                {wsReady ? 'Connected' : 'Connecting\u2026'}
+                {wsReady ? 'Connected' : 'Connecting...'}
               </span>
             </div>
 
             <CallControls callActive={callActive} status={status} onToggleCall={toggleCall} disabled={!wsReady && !callActive} />
 
-            {globalError && (
+            {errorMessage && (
               <div className="mt-4 px-4 py-3 bg-red-50 border border-red-200 rounded-xl text-red-700 text-sm">
-                {globalError}
+                {errorMessage}
               </div>
             )}
+
             {recorder.error && (
               <div className="mt-4 px-4 py-3 bg-red-50 border border-red-200 rounded-xl text-red-700 text-sm">
                 {recorder.error}
@@ -117,21 +184,25 @@ export default function App() {
             )}
 
             <p className="mt-5 text-xs text-slate-400 leading-relaxed">
-              Speak in <span className="font-semibold text-slate-600">English</span> or <span className="font-semibold text-slate-600">Hindi</span>. Pause briefly after each reply.
+              Speak in <span className="font-semibold text-slate-600">English</span> or{' '}
+              <span className="font-semibold text-slate-600">Hindi</span>. Pause briefly after each reply.
             </p>
+            <p className="mt-2 text-xs text-slate-400 leading-relaxed">
+              Tip: use a quiet place, keep the mic close, and say short answers (example: &quot;My name is Ram&quot;, &quot;I have a cold&quot;, &quot;It is moderate&quot;).</p>
           </section>
 
           <section className="flex flex-col gap-6">
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 flex flex-col flex-1 min-h-[400px]">
               <Transcript messages={transcript} />
             </div>
+
             {report && <HealthReport report={report} />}
           </section>
         </main>
 
         <footer className="text-center mt-10 pb-6">
           <p className="text-xs text-slate-400">
-            STT: Whisper Large-v3 Turbo (Transformers.js) &middot; LLM: Gemini + OpenRouter &middot; TTS: Browser SpeechSynthesis
+            STT: Whisper (Groq API) | LLM: Gemini + OpenRouter | TTS: Browser SpeechSynthesis
           </p>
         </footer>
       </div>
