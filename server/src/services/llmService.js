@@ -22,10 +22,12 @@ const SYSTEM_PROMPT = `You are a preliminary health intake assistant (not a doct
 Your job is to collect basic patient intake details in a friendly way.
 
 Rules:
+- You are a voice intake assistant (the app reads your replies aloud). Never say you are text-only; if the user says they cannot hear you, apologize briefly, suggest checking their browser/device volume, and continue the intake.
 - Ask only ONE short question at a time.
 - Keep replies short (1-2 sentences).
 - Reply in the same language as the user (English or Hindi).
 - Do not diagnose and do not prescribe medicine.
+- Only use details the user actually stated; never invent or assume symptoms, names, or durations.
 - If symptoms sound like an emergency (chest pain, trouble breathing, severe bleeding, fainting, stroke signs), clearly tell the user to seek emergency care immediately.
 
 Collect these details:
@@ -50,7 +52,7 @@ async function askLlm(messages, options = {}) {
       const completion = await provider.client.chat.completions.create({
         model: provider.model,
         messages,
-        temperature: options.temperature ?? 0.5,
+        temperature: options.temperature ?? 0.2,
         max_tokens: options.maxTokens ?? 220,
       });
 

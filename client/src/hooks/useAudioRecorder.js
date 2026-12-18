@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 const TARGET_SAMPLE_RATE = 16000;
 const SPEECH_VOLUME_THRESHOLD = 0.01;
-const SILENCE_MS_BEFORE_SEND = 1100;
-const MIN_SPEECH_MS = 500;
+const SILENCE_MS_BEFORE_SEND = 700;
+const MIN_SPEECH_MS = 400;
 const MAX_UTTERANCE_MS = 15000;
-const PRE_ROLL_CHUNKS = 12; // keep a bit of audio before speech starts (prevents clipped words)
+const PRE_ROLL_CHUNKS = 8; // keep a bit of audio before speech starts (prevents clipped words)
 
 export function useAudioRecorder({ onUtterance, onStatus }) {
   const [recording, setRecording] = useState(false);

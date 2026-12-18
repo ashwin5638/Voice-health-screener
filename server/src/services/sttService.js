@@ -63,8 +63,6 @@ export async function transcribeAudio(audioSamples, options = {}) {
     file,
     response_format: 'verbose_json',
     temperature: 0,
-    prompt:
-      'Health intake conversation in English or Hindi. Examples: My name is Ram. My name is Ashwin. I have a cold. I have fever. It is moderate.',
   };
 
   // If we already detected language earlier, pass it to improve accuracy.
@@ -72,8 +70,18 @@ export async function transcribeAudio(audioSamples, options = {}) {
 
   const result = await groq.audio.transcriptions.create(request);
 
+  // Drop segments that Whisper itself flags as likely silence/noise hallucinations.
+  const segments = Array.isArray(result?.segments) ? result.segments : null;
+  const text = segments
+    ? segments
+        .filter((s) => (s.no_speech_prob ?? 0) <= 0.75 && (s.avg_logprob ?? 0) >= -1.2)
+        .map((s) => s.text || '')
+        .join(' ')
+        .trim()
+    : (result?.text || '').trim();
+
   return {
-    text: (result?.text || '').trim(),
+    text,
     language: normalizeLanguage(result?.language) || preferredLanguage || 'en',
   };
 }

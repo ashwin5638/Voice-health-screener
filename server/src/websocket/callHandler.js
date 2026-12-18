@@ -1,9 +1,10 @@
 import { transcribeAudio, getSTTStatus } from '../services/sttService.js';
 import { generateAgentReply } from '../services/llmService.js';
 import { buildReport } from '../services/reportService.js';
+import { synthesizeSpeech } from '../services/ttsService.js';
 
 const TARGET_SAMPLE_RATE = 16000;
-const MIN_AUDIO_VOLUME = 0.008; // skip silent audio
+const MIN_AUDIO_VOLUME = 0.012; // skip silent/background-noise audio
 const MIN_UTTERANCE_SECONDS = 0.4; // skip tiny clips
 
 export function createCallHandler(ws) {
@@ -47,9 +48,7 @@ async function handleStartCall(ws, session) {
   const greeting =
     "Hello, I'm your preliminary health intake assistant. I'll ask a few quick questions to summarise your concern. To begin, what's your name?";
 
-  session.messages.push({ role: 'assistant', content: greeting });
-  send(ws, 'AGENT_TEXT', { text: greeting, language: 'en' });
-  send(ws, 'STATUS', { status: 'SPEAKING' });
+  await sendAgentReply(ws, session, greeting);
 }
 
 async function handleAudioChunk(ws, session, message) {
@@ -102,11 +101,28 @@ async function processAudioQueue(ws, session) {
     send(ws, 'STATUS', { status: 'THINKING' });
     const reply = await generateAgentReply(session.messages);
 
-    // 3) Send assistant reply back to client (client will speak it)
-    session.messages.push({ role: 'assistant', content: reply });
-    send(ws, 'AGENT_TEXT', { text: reply, language: session.language });
-    send(ws, 'STATUS', { status: 'SPEAKING' });
+    // 3) Send assistant reply back to client (with server-generated audio)
+    await sendAgentReply(ws, session, reply);
+
+    // 4) If the assistant announced the report is ready, generate and send it automatically.
+    if (/preparing your report|report will be shown|show your report|रिपोर्ट/i.test(reply)) {
+      session.active = false;
+      const report = await buildReport(session.messages);
+      send(ws, 'FINAL_REPORT', report);
+      send(ws, 'STATUS', { status: 'IDLE' });
+    }
   }
+}
+
+async function sendAgentReply(ws, session, text) {
+  session.messages.push({ role: 'assistant', content: text });
+  const audio = await synthesizeSpeech(text, session.language);
+  send(ws, 'AGENT_TEXT', {
+    text,
+    language: session.language,
+    ...(audio ? audio : {}),
+  });
+  send(ws, 'STATUS', { status: 'SPEAKING' });
 }
 
 async function handleEndCall(ws, session) {
@@ -147,7 +163,7 @@ function cleanTranscript(text) {
   if (!cleaned || cleaned.length <= 1) return '';
 
   // Ignore common Whisper noise/hallucinations.
-  const noise = /^(thank you|thanks for watching|subscribe|bye|you|ok|okay|um|uh|ah)\s*[.!?]*$/i;
+  const noise = /^(thank you.*|thanks for watching.*|subscribe.*|bye|you|ok|okay|um|uh|ah|examples?|subtitles?.*|captions?.*|amara\.org.*)$/i;
   if (noise.test(cleaned)) return '';
 
   // Small MVP fixes for common misheard health phrases.

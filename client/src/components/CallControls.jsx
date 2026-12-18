@@ -23,8 +23,8 @@ export default function CallControls({ callActive, status, onToggleCall, disable
       <button
         className={`w-full px-6 py-4 text-base font-semibold rounded-full border-none cursor-pointer text-white transition-all duration-200 ${
           callActive
-            ? 'bg-gradient-to-br from-red-500 to-red-600 hover:from-red-600 hover:to-red-700'
-            : 'bg-gradient-to-br from-emerald-500 to-emerald-600 hover:from-emerald-600 hover:to-emerald-700'
+            ? 'bg-red-600 hover:bg-red-700'
+            : 'bg-green-600 hover:bg-green-700'
         } ${disabled ? 'opacity-50 cursor-not-allowed' : ''}`}
         onClick={onToggleCall}
         disabled={disabled}

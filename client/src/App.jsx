@@ -5,7 +5,7 @@ import Transcript from './components/Transcript.jsx';
 import HealthReport from './components/HealthReport.jsx';
 import { useWebSocket } from './hooks/useWebSocket.js';
 import { useAudioRecorder } from './hooks/useAudioRecorder.js';
-import { speakText, stopSpeaking, isTTSAvailable, setOnSpeechEnd } from './services/ttsService.js';
+import { speakText, playAudioBase64, stopSpeaking, isTTSAvailable, setOnSpeechEnd, primeTTS } from './services/ttsService.js';
 
 export default function App() {
   const [status, setStatus] = useState('IDLE');
@@ -49,8 +49,6 @@ export default function App() {
         break;
 
       case 'FINAL_REPORT':
-        stopSpeaking();
-        isAssistantSpeakingRef.current = false;
         setReport(message);
         break;
 
@@ -82,6 +80,11 @@ export default function App() {
     setTranscript((prev) => [...prev, { role: 'agent', text, language: message.language }]);
     isAssistantSpeakingRef.current = true;
     setStatus('SPEAKING');
+
+    if (message.audioBase64) {
+      playAudioBase64(message.audioBase64, message.audioMime, text, language);
+      return;
+    }
 
     if (isTTSAvailable()) {
       speakText(text, language);
@@ -131,6 +134,9 @@ export default function App() {
       setErrorMessage('Not connected to server yet. Please wait a moment and try again.');
       return;
     }
+
+    // Unlock browser speech on a direct user click (needed on some mobile browsers).
+    primeTTS();
 
     setTranscript([]);
     setReport(null);
@@ -187,8 +193,6 @@ export default function App() {
               Speak in <span className="font-semibold text-slate-600">English</span> or{' '}
               <span className="font-semibold text-slate-600">Hindi</span>. Pause briefly after each reply.
             </p>
-            <p className="mt-2 text-xs text-slate-400 leading-relaxed">
-              Tip: use a quiet place, keep the mic close, and say short answers (example: &quot;My name is Ram&quot;, &quot;I have a cold&quot;, &quot;It is moderate&quot;).</p>
           </section>
 
           <section className="flex flex-col gap-6">
